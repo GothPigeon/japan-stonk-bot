@@ -9,6 +9,7 @@ import aiohttp
 from typing import Optional, List, Tuple
 import json
 import pytz
+import os
 
 # Bot configuration
 INTENTS = discord.Intents.default()
@@ -24,7 +25,12 @@ BOOSTER_MULTIPLIER = 2
 COMMISSION_RATE = 0.002  # 0.2%
 MARGIN_CALL_THRESHOLD = 1.5  # 150%
 BLACKJACK_MIN_BET = 500
-DATABASE_FILE = "japan_stock_bot.db"
+
+# Database file - uses persistent storage if available
+import os
+DATABASE_FILE = os.getenv("DATABASE_PATH", "japan_stock_bot.db")
+# For Koyeb: set DATABASE_PATH=/app/data/japan_stock_bot.db
+# For local: uses japan_stock_bot.db in current directory
 
 # Development mode - set to True to use mock prices if API fails
 DEV_MODE = False  # Set to True for testing without API access
@@ -134,15 +140,20 @@ TSE_HOLIDAYS = [
 # Database setup
 def init_db():
     """Initialize the SQLite database"""
+    # Ensure directory exists for database file
+    db_dir = os.path.dirname(DATABASE_FILE)
+    if db_dir and not os.path.exists(db_dir):
+        os.makedirs(db_dir, exist_ok=True)
+    
     conn = sqlite3.connect(DATABASE_FILE)
     c = conn.cursor()
     
-    # Users table
+    # Users table - use TEXT for datetime fields
     c.execute('''CREATE TABLE IF NOT EXISTS users (
         user_id INTEGER PRIMARY KEY,
         balance INTEGER DEFAULT 0,
-        last_weekly TIMESTAMP,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        last_weekly TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
     )''')
     
     # Stock positions table
@@ -173,24 +184,35 @@ def init_db():
 def get_user(user_id: int) -> dict:
     """Get or create user data"""
     conn = sqlite3.connect(DATABASE_FILE)
+    conn.row_factory = sqlite3.Row  # Access columns by name
     c = conn.cursor()
     
     c.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
     user = c.fetchone()
     
     if not user:
+        now = datetime.now().isoformat()
         c.execute("INSERT INTO users (user_id, balance, last_weekly) VALUES (?, ?, ?)",
-                  (user_id, STARTING_BALANCE, datetime.now()))
+                  (user_id, STARTING_BALANCE, now))
         conn.commit()
-        user = (user_id, STARTING_BALANCE, datetime.now(), datetime.now())
+        
+        # Fetch the newly created user
+        c.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+        user = c.fetchone()
+    
+    # Parse datetime strings
+    last_weekly_str = user['last_weekly']
+    created_at_str = user['created_at']
+    
+    result = {
+        'user_id': user['user_id'],
+        'balance': user['balance'],
+        'last_weekly': datetime.fromisoformat(last_weekly_str) if isinstance(last_weekly_str, str) else last_weekly_str,
+        'created_at': datetime.fromisoformat(created_at_str) if isinstance(created_at_str, str) else created_at_str
+    }
     
     conn.close()
-    return {
-        'user_id': user[0],
-        'balance': user[1],
-        'last_weekly': datetime.fromisoformat(user[2]) if user[2] else datetime.now(),
-        'created_at': datetime.fromisoformat(user[3]) if user[3] else datetime.now()
-    }
+    return result
 
 
 def update_balance(user_id: int, new_balance: int):
@@ -635,11 +657,17 @@ async def weekly_payout():
     c = conn.cursor()
     
     now = datetime.now()
+    now_str = now.isoformat()
     c.execute("SELECT user_id, last_weekly FROM users")
     users = c.fetchall()
     
     for user_id, last_weekly_str in users:
-        last_weekly = datetime.fromisoformat(last_weekly_str) if last_weekly_str else now
+        if not last_weekly_str:
+            continue
+            
+        # Parse the datetime string
+        last_weekly = datetime.fromisoformat(last_weekly_str) if isinstance(last_weekly_str, str) else last_weekly_str
+        
         if now - last_weekly >= timedelta(days=7):
             # Check if user is a booster
             try:
@@ -651,7 +679,7 @@ async def weekly_payout():
             
             payout = WEEKLY_INCOME * (BOOSTER_MULTIPLIER if is_booster else 1)
             c.execute("UPDATE users SET balance = balance + ?, last_weekly = ? WHERE user_id = ?",
-                      (payout, now, user_id))
+                      (payout, now_str, user_id))
     
     conn.commit()
     conn.close()
